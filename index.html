@@ -680,7 +680,7 @@ if('serviceWorker' in navigator){
 }
 
 /* ============================= DATA LAYER ============================= */
-const APP_VERSION='2.8';
+const APP_VERSION='3.4';
 const APP_CODENAME='Inkwell';
 const DAY_NAMES = ['Mon','Tue','Wed','Thu','Fri','Sat','Sun'];
 const DAY_NAMES_FULL = ['Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday'];
@@ -792,6 +792,11 @@ let stopwatchIntervalId=null;
 let pendingPhotoData=null;
 let photoState=null;
 let photoFileHandle=null;
+let viewingPhotoId=null;
+let photoLockedRaw=null;      // raw {locked:true,...} wrapper waiting for a password this session
+let photoLockKey=null;        // derived CryptoKey, held in memory only — never written to disk
+let photoLockMeta=null;       // {saltB64, iterations} for the currently-active lock, needed to re-encrypt on save
+let photoLockLastWrapper=null;// last known-good locked wrapper on disk, used to verify a password before changing/removing it
 let timer={running:false,mode:'work',remaining:25*60,subjectId:null,intervalId:null,cyclesDone:0};
 
 const supportsFSAccess='showOpenFilePicker' in window;
@@ -863,6 +868,7 @@ async function openFile(){
       state=migrateState(JSON.parse(text));
       fileHandle=handle;
       photoState=null; photoFileHandle=null;
+      photoLockedRaw=null; photoLockKey=null; photoLockMeta=null; photoLockLastWrapper=null;
       lastSavedAt=Date.now();
       onFileReady(handle.name);
     }else{
@@ -873,6 +879,7 @@ async function openFile(){
 async function newFile(){
   state=defaultState();
   photoState=null; photoFileHandle=null;
+  photoLockedRaw=null; photoLockKey=null; photoLockMeta=null; photoLockLastWrapper=null;
   if(supportsFSAccess){
     try{
       const handle=await window.showSaveFilePicker({suggestedName:'ledger-data.json',types:[{description:'Ledger data',accept:{'application/json':['.json']}}]});
@@ -1127,6 +1134,7 @@ document.getElementById('fileInput').addEventListener('change',async e=>{
     state=migrateState(JSON.parse(text));
     fileHandle=null;
     photoState=null; photoFileHandle=null;
+    photoLockedRaw=null; photoLockKey=null; photoLockMeta=null; photoLockLastWrapper=null;
     onFileReady(file.name+' (imported — Save to download updates)');
   }catch(err){ toast('Could not read file: '+err.message); }
   e.target.value='';
@@ -1136,9 +1144,17 @@ document.getElementById('photoFileInput').addEventListener('change',async e=>{
   if(!file) return;
   try{
     const text=await file.text();
-    photoState=migratePhotoState(JSON.parse(text));
+    const parsed=JSON.parse(text);
+    if(isLockedPhotoFile(parsed)){
+      photoLockedRaw=parsed; photoLockLastWrapper=parsed; photoState=null;
+      photoLockKey=null; photoLockMeta=null;
+      toast('Photos file loaded — enter your password to unlock it.');
+    }else{
+      photoState=migratePhotoState(parsed);
+      photoLockedRaw=null; photoLockKey=null; photoLockMeta=null; photoLockLastWrapper=null;
+      toast('Photos file loaded.');
+    }
     photoFileHandle=null;
-    toast('Photos file loaded.');
     render();
   }catch(err){ toast('Could not read photos file: '+err.message); }
   e.target.value='';
@@ -1221,7 +1237,14 @@ function buildNav(){
 function openModal(html){
   document.getElementById('modalRoot').innerHTML=`<div class="modal-backdrop" data-action="close-modal"><div class="modal">${html}</div></div>`;
 }
-function closeModal(){ document.getElementById('modalRoot').innerHTML=''; pendingPhotoData=null; stopWebcamStream(); }
+function closeModal(){ document.getElementById('modalRoot').innerHTML=''; pendingPhotoData=null; stopWebcamStream(); viewingPhotoId=null; }
+document.addEventListener('keydown', (e)=>{
+  if(!viewingPhotoId) return;
+  const tag=(document.activeElement && document.activeElement.tagName) || '';
+  if(tag==='TEXTAREA' || tag==='INPUT') return; // don't hijack arrows while typing a note
+  if(e.key==='ArrowLeft'){ e.preventDefault(); navigatePhoto(-1); }
+  else if(e.key==='ArrowRight'){ e.preventDefault(); navigatePhoto(1); }
+});
 
 /* ============================= HELPERS: subjects ============================= */
 function subj(id){ return state.subjects.find(s=>s.id===id); }
@@ -1779,14 +1802,105 @@ function photosLinked(){ return photoState!==null; }
 function getPhotosArray(){ return photosLinked() ? photoState.photos : (state.photos||[]); }
 function markPhotosDirty(){ if(photosLinked()) schedulePhotoSave(); else scheduleSave(); }
 
+/* ---- Password-lock (client-side encryption) ----
+   A locked photos file on disk looks like:
+     {version:2, locked:true, kdf:'PBKDF2', hash:'SHA-256', iterations, salt, iv, ciphertext}
+   `salt` and `iv` are base64, not secret — they just make the key/cipher unique per file/save.
+   `ciphertext` is the AES-256-GCM encryption of {photos:[...]}, keyed from the password via PBKDF2.
+   Nothing here is decryptable without the password — not by opening the file in a text editor,
+   not by inspecting it on disk, and not by this app itself unless it's been unlocked this session. */
+const PHOTO_LOCK_ITERATIONS=250000;
+function isLockedPhotoFile(parsed){
+  return !!(parsed && parsed.locked===true && typeof parsed.ciphertext==='string' && typeof parsed.salt==='string' && typeof parsed.iv==='string');
+}
+function bufToB64(buf){
+  const bytes=buf instanceof Uint8Array?buf:new Uint8Array(buf);
+  let bin=''; bytes.forEach(b=>bin+=String.fromCharCode(b));
+  return btoa(bin);
+}
+function b64ToBuf(b64){
+  const bin=atob(b64);
+  const bytes=new Uint8Array(bin.length);
+  for(let i=0;i<bin.length;i++) bytes[i]=bin.charCodeAt(i);
+  return bytes;
+}
+async function deriveLockKey(password, saltBytes, iterations){
+  const enc=new TextEncoder();
+  const baseKey=await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey(
+    {name:'PBKDF2', salt:saltBytes, iterations:iterations||PHOTO_LOCK_ITERATIONS, hash:'SHA-256'},
+    baseKey, {name:'AES-GCM', length:256}, false, ['encrypt','decrypt']
+  );
+}
+async function unlockPhotosWithPassword(password){
+  const raw=photoLockedRaw;
+  if(!raw) return false;
+  try{
+    const salt=b64ToBuf(raw.salt), iv=b64ToBuf(raw.iv);
+    const key=await deriveLockKey(password, salt, raw.iterations);
+    const ptBuf=await crypto.subtle.decrypt({name:'AES-GCM', iv}, key, b64ToBuf(raw.ciphertext));
+    const parsed=JSON.parse(new TextDecoder().decode(ptBuf));
+    photoState={version:2, locked:true, photos:parsed.photos||[]};
+    photoLockKey=key;
+    photoLockMeta={saltB64:raw.salt, iterations:raw.iterations};
+    photoLockLastWrapper=raw;
+    photoLockedRaw=null;
+    return true;
+  }catch(err){ return false; } // wrong password → GCM auth failure, or a corrupt file
+}
+async function verifyLockPassword(password){
+  if(!photoLockLastWrapper) return false;
+  try{
+    const salt=b64ToBuf(photoLockLastWrapper.salt), iv=b64ToBuf(photoLockLastWrapper.iv);
+    const key=await deriveLockKey(password, salt, photoLockLastWrapper.iterations);
+    await crypto.subtle.decrypt({name:'AES-GCM', iv}, key, b64ToBuf(photoLockLastWrapper.ciphertext));
+    return true;
+  }catch(err){ return false; }
+}
+async function lockPhotosWithPassword(password){
+  const salt=crypto.getRandomValues(new Uint8Array(16));
+  photoLockKey=await deriveLockKey(password, salt, PHOTO_LOCK_ITERATIONS);
+  photoLockMeta={saltB64:bufToB64(salt), iterations:PHOTO_LOCK_ITERATIONS};
+  photoState.locked=true; photoState.version=2;
+  await savePhotoFile(false);
+}
+async function changeLockPassword(newPassword){
+  const salt=crypto.getRandomValues(new Uint8Array(16));
+  photoLockKey=await deriveLockKey(newPassword, salt, PHOTO_LOCK_ITERATIONS);
+  photoLockMeta={saltB64:bufToB64(salt), iterations:PHOTO_LOCK_ITERATIONS};
+  await savePhotoFile(false);
+}
+async function removeLockPassword(){
+  photoState.locked=false;
+  photoLockKey=null; photoLockMeta=null; photoLockLastWrapper=null;
+  await savePhotoFile(false);
+}
+async function serializePhotoStateForDisk(){
+  if(photoState && photoState.locked && photoLockKey){
+    const iv=crypto.getRandomValues(new Uint8Array(12));
+    const plaintext=new TextEncoder().encode(JSON.stringify({photos:photoState.photos}));
+    const ctBuf=await crypto.subtle.encrypt({name:'AES-GCM', iv}, photoLockKey, plaintext);
+    const wrapper={
+      version:2, locked:true, kdf:'PBKDF2', hash:'SHA-256',
+      iterations:photoLockMeta.iterations, salt:photoLockMeta.saltB64,
+      iv:bufToB64(iv), ciphertext:bufToB64(ctBuf)
+    };
+    photoLockLastWrapper=wrapper;
+    return JSON.stringify(wrapper, null, 2);
+  }
+  return JSON.stringify(photoState, null, 2);
+}
+
 let photoSaveTimeout=null;
-async function writePhotoStateToHandle(handle,data){
+async function writePhotoStateToHandle(handle){
+  const text=await serializePhotoStateForDisk();
   const writable=await handle.createWritable();
-  await writable.write(JSON.stringify(data,null,2));
+  await writable.write(text);
   await writable.close();
 }
-function downloadPhotoFile(){
-  const blob=new Blob([JSON.stringify(photoState,null,2)],{type:'application/json'});
+async function downloadPhotoFile(){
+  const text=await serializePhotoStateForDisk();
+  const blob=new Blob([text],{type:'application/json'});
   const url=URL.createObjectURL(blob);
   const a=document.createElement('a');
   a.href=url; a.download='ledger-photos.json'; a.click();
@@ -1795,10 +1909,10 @@ function downloadPhotoFile(){
 async function savePhotoFile(auto){
   if(!photoState) return;
   if(photoFileHandle){
-    try{ await writePhotoStateToHandle(photoFileHandle,photoState); }
+    try{ await writePhotoStateToHandle(photoFileHandle); }
     catch(err){ if(!auto) toast('Could not save photos: '+err.message); }
   }else{
-    if(!auto) downloadPhotoFile();
+    if(!auto) await downloadPhotoFile();
   }
 }
 function schedulePhotoSave(){
@@ -1812,18 +1926,27 @@ async function linkPhotoFile(mode){
         const [handle]=await window.showOpenFilePicker({types:[{description:'Ledger photos',accept:{'application/json':['.json']}}]});
         const file=await handle.getFile();
         const text=await file.text();
-        photoState=migratePhotoState(JSON.parse(text));
+        const parsed=JSON.parse(text);
+        if(isLockedPhotoFile(parsed)){
+          photoLockedRaw=parsed; photoLockLastWrapper=parsed; photoState=null;
+          photoLockKey=null; photoLockMeta=null;
+        }else{
+          photoState=migratePhotoState(parsed);
+          photoLockedRaw=null; photoLockKey=null; photoLockMeta=null; photoLockLastWrapper=null;
+        }
         photoFileHandle=handle;
       }else{
         const handle=await window.showSaveFilePicker({suggestedName:'ledger-photos.json',types:[{description:'Ledger photos',accept:{'application/json':['.json']}}]});
         photoState=defaultPhotoState();
         photoFileHandle=handle;
-        await writePhotoStateToHandle(handle,photoState);
+        photoLockedRaw=null; photoLockKey=null; photoLockMeta=null; photoLockLastWrapper=null;
+        await writePhotoStateToHandle(handle);
       }
     }else{
       if(mode==='open'){ document.getElementById('photoFileInput').click(); return; }
       photoState=defaultPhotoState();
       photoFileHandle=null;
+      photoLockedRaw=null; photoLockKey=null; photoLockMeta=null; photoLockLastWrapper=null;
     }
     render();
   }catch(err){ if(err.name!=='AbortError') toast(err.message); }
@@ -1866,6 +1989,10 @@ async function importPhotosFlow(){
   }
 }
 async function handleImportedPhotoJSON(parsed, sourceHandle, sourceName){
+  if(isLockedPhotoFile(parsed)){
+    toast('That file is password-locked. Open it as your linked photos file and unlock it first, then import from elsewhere.');
+    return;
+  }
   let candidates=null;
   if(parsed && Array.isArray(parsed.photos)) candidates=parsed.photos;
   else if(Array.isArray(parsed)) candidates=parsed;
@@ -1996,7 +2123,11 @@ function photoCaptureModalHtml(){
 }
 function photoModalHtml(p){
   return `<h2>${fmtDateTime(p.takenAt)}</h2>
-  <img src="${p.dataUrl}" style="width:100%;max-height:400px;object-fit:contain;border-radius:10px;margin-bottom:12px;background:var(--paper-3);">
+  <div style="position:relative;">
+    <img src="${p.dataUrl}" style="width:100%;max-height:400px;object-fit:contain;border-radius:10px;margin-bottom:12px;background:var(--paper-3);display:block;">
+    <button class="btn" data-action="prev-photo" title="Previous photo (←)" style="position:absolute;left:6px;top:calc(50% - 18px);padding:6px 11px;line-height:1;font-size:16px;opacity:.88;">‹</button>
+    <button class="btn" data-action="next-photo" title="Next photo (→)" style="position:absolute;right:6px;top:calc(50% - 18px);padding:6px 11px;line-height:1;font-size:16px;opacity:.88;">›</button>
+  </div>
   <div class="field"><label>Note</label><textarea id="mf-photo-edit-note" placeholder="Add a note...">${esc(p.note)}</textarea></div>
   <div class="modalactions">
     <button class="btn danger" data-action="delete-photo" data-id="${p.id}">Delete</button>
@@ -2004,7 +2135,27 @@ function photoModalHtml(p){
     <button class="btn primary" data-action="save-photo-note" data-id="${p.id}">Save note</button>
   </div>`;
 }
+function navigatePhoto(delta){
+  if(!viewingPhotoId) return;
+  const photos=getPhotosArray().slice().sort((a,b)=>b.takenAt.localeCompare(a.takenAt));
+  if(!photos.length) return;
+  const idx=photos.findIndex(x=>x.id===viewingPhotoId);
+  if(idx===-1) return;
+  const next=photos[(idx+delta+photos.length)%photos.length];
+  viewingPhotoId=next.id;
+  openModal(photoModalHtml(next));
+}
 function renderPhotos(){
+  if(photoLockedRaw){
+    return `
+    <div class="pagehead"><div><h1>Photos</h1><div class="sub">🔒 Locked</div></div></div>
+    <div class="card" style="text-align:center;padding:36px 20px;max-width:340px;margin:0 auto;">
+      <div style="font-size:28px;margin-bottom:8px;">🔒</div>
+      <div style="font-size:13px;color:var(--ink-soft);margin-bottom:16px;">This photos file is password-locked. Enter the password to view it in this session.</div>
+      <div class="field"><input type="password" id="photo-unlock-pw" placeholder="Password" autocomplete="current-password"></div>
+      <button class="btn primary" data-action="unlock-photos" style="width:100%;margin-top:6px;">Unlock</button>
+    </div>`;
+  }
   const hasLegacy=!photosLinked() && state.photos && state.photos.length>0;
   if(!photosLinked() && !hasLegacy){
     return `
@@ -2028,7 +2179,21 @@ function renderPhotos(){
       </div>
     </div>`:'';
   const sizeLabel=fmtBytes(estimatePhotosBytes(photos));
-  const fileLabel=photosLinked()?`<div class="sub">${photoFileHandle?esc(photoFileHandle.name):'photos file linked'} · ${photos.length} photo${photos.length===1?'':'s'} · ~${sizeLabel}</div>`:`<div class="sub">${photos.length} photo${photos.length===1?'':'s'} saved in your ledger · ~${sizeLabel}</div>`;
+  const fileLabel=photosLinked()?`<div class="sub">${photoFileHandle?esc(photoFileHandle.name):'photos file linked'} · ${photos.length} photo${photos.length===1?'':'s'} · ~${sizeLabel}${photoState&&photoState.locked?' · 🔒 locked':''}</div>`:`<div class="sub">${photos.length} photo${photos.length===1?'':'s'} saved in your ledger · ~${sizeLabel}</div>`;
+  const securityCard=photosLinked()?`
+    <div class="card" style="margin-top:16px;">
+      <h3 style="margin:0 0 6px;font-size:14px;">Photo file security</h3>
+      ${photoState.locked?`
+        <div style="font-size:12px;color:var(--ink-soft);margin-bottom:10px;line-height:1.5;">🔒 Locked — on disk this file is unreadable ciphertext without the password, and it'll ask again next time it's opened, in the app or anywhere else.</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button class="btn" data-action="change-photo-password">Change password</button>
+          <button class="btn danger" data-action="remove-photo-password">Remove password</button>
+        </div>
+      `:`
+        <div style="font-size:12px;color:var(--ink-soft);margin-bottom:10px;line-height:1.5;">Not locked — anyone with this device or this file can open it as-is. Add a password to encrypt it.</div>
+        <button class="btn primary" data-action="set-photo-password">Lock with a password</button>
+      `}
+    </div>`:'';
   return `
   <div class="pagehead">
     <div><h1>Photos</h1>${fileLabel}</div>
@@ -2044,7 +2209,37 @@ function renderPhotos(){
       <div class="photo-meta">${fmtDateTime(p.takenAt)}</div>
     </div>`).join('')}</div>`
     : '<div class="empty">No photos yet. Snap something from your study session.</div>'}
+  ${securityCard}
   `;
+}
+function setPhotoPasswordModalHtml(){
+  return `<h2>Lock your photos</h2>
+  <div style="font-size:12.5px;color:var(--ink-soft);margin-bottom:12px;line-height:1.5;">Choose a password. You'll need it to open this photos file from now on — in the app, and if the raw file is ever opened directly. There's no way to recover it if the password is lost, so keep it somewhere safe.</div>
+  <div class="field"><label>Password</label><input type="password" id="pw-new1" autocomplete="new-password"></div>
+  <div class="field"><label>Confirm password</label><input type="password" id="pw-new2" autocomplete="new-password"></div>
+  <div class="modalactions">
+    <button class="btn" data-action="close-modal">Cancel</button>
+    <button class="btn primary" data-action="confirm-set-photo-password">Lock photos</button>
+  </div>`;
+}
+function changePhotoPasswordModalHtml(){
+  return `<h2>Change password</h2>
+  <div class="field"><label>Current password</label><input type="password" id="pw-cur" autocomplete="current-password"></div>
+  <div class="field"><label>New password</label><input type="password" id="pw-new1" autocomplete="new-password"></div>
+  <div class="field"><label>Confirm new password</label><input type="password" id="pw-new2" autocomplete="new-password"></div>
+  <div class="modalactions">
+    <button class="btn" data-action="close-modal">Cancel</button>
+    <button class="btn primary" data-action="confirm-change-photo-password">Update password</button>
+  </div>`;
+}
+function removePhotoPasswordModalHtml(){
+  return `<h2>Remove password?</h2>
+  <div style="font-size:12.5px;color:var(--ink-soft);margin-bottom:12px;line-height:1.5;">This photos file goes back to plain, readable storage — no password needed to open it, in the app or directly on disk.</div>
+  <div class="field"><label>Current password</label><input type="password" id="pw-cur" autocomplete="current-password"></div>
+  <div class="modalactions">
+    <button class="btn" data-action="close-modal">Cancel</button>
+    <button class="btn danger" data-action="confirm-remove-photo-password">Remove password</button>
+  </div>`;
 }
 
 /* ============================= STATS VIEW ============================= */
@@ -2491,9 +2686,11 @@ document.body.addEventListener('click', async function(e){
   }
   if(action==='view-photo'){
     const p=getPhotosArray().find(x=>x.id===el.dataset.id);
-    if(p) openModal(photoModalHtml(p));
+    if(p){ viewingPhotoId=p.id; openModal(photoModalHtml(p)); }
     return;
   }
+  if(action==='prev-photo'){ navigatePhoto(-1); return; }
+  if(action==='next-photo'){ navigatePhoto(1); return; }
   if(action==='save-photo-note'){
     const p=getPhotosArray().find(x=>x.id===el.dataset.id);
     if(p) p.note=document.getElementById('mf-photo-edit-note').value.trim();
@@ -2516,6 +2713,49 @@ document.body.addEventListener('click', async function(e){
     a.href=p.dataUrl;
     a.download='ledger-photo-'+p.takenAt.replace(/[:.]/g,'-')+'.jpg';
     a.click();
+    return;
+  }
+  if(action==='unlock-photos'){
+    const input=document.getElementById('photo-unlock-pw');
+    const pw=input?input.value:'';
+    if(!pw){ toast('Enter your password.'); return; }
+    const ok=await unlockPhotosWithPassword(pw);
+    if(ok){ toast('Unlocked.'); render(); } else { toast('Incorrect password.'); }
+    return;
+  }
+  if(action==='set-photo-password'){ openModal(setPhotoPasswordModalHtml()); return; }
+  if(action==='confirm-set-photo-password'){
+    const p1=document.getElementById('pw-new1').value, p2=document.getElementById('pw-new2').value;
+    if(p1.length<6){ toast('Use at least 6 characters.'); return; }
+    if(p1!==p2){ toast('Passwords don’t match.'); return; }
+    closeModal();
+    await lockPhotosWithPassword(p1);
+    toast('Photos locked.');
+    render();
+    return;
+  }
+  if(action==='change-photo-password'){ openModal(changePhotoPasswordModalHtml()); return; }
+  if(action==='confirm-change-photo-password'){
+    const cur=document.getElementById('pw-cur').value;
+    const p1=document.getElementById('pw-new1').value, p2=document.getElementById('pw-new2').value;
+    const ok=await verifyLockPassword(cur);
+    if(!ok){ toast('Current password is incorrect.'); return; }
+    if(p1.length<6){ toast('Use at least 6 characters.'); return; }
+    if(p1!==p2){ toast('New passwords don’t match.'); return; }
+    closeModal();
+    await changeLockPassword(p1);
+    toast('Password updated.');
+    return;
+  }
+  if(action==='remove-photo-password'){ openModal(removePhotoPasswordModalHtml()); return; }
+  if(action==='confirm-remove-photo-password'){
+    const cur=document.getElementById('pw-cur').value;
+    const ok=await verifyLockPassword(cur);
+    if(!ok){ toast('Current password is incorrect.'); return; }
+    closeModal();
+    await removeLockPassword();
+    toast('Password removed — photos file is no longer locked.');
+    render();
     return;
   }
 

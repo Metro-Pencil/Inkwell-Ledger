@@ -1,4 +1,11 @@
-const CACHE_NAME = 'ledger-cache-v13';
+// Cache Storage is shared across every app on this origin (username.github.io),
+// not per sub-path — so if a "beta" build of this app is ever hosted at a
+// different path under the same GitHub Pages account, its service worker sees
+// the exact same cache list this one does. CACHE_PREFIX makes sure this
+// service worker's cleanup step only ever touches caches that belong to *this*
+// build (main), never a beta build's cache, even though they share an origin.
+const CACHE_PREFIX = 'ledger-main-cache-';
+const CACHE_NAME = CACHE_PREFIX + 'v17';
 const APP_SHELL = [
   './index.html',
   './manifest.json',
@@ -21,7 +28,9 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))))
+      .then((keys) => Promise.all(
+        keys.filter((k) => k.startsWith(CACHE_PREFIX) && k !== CACHE_NAME).map((k) => caches.delete(k))
+      ))
       .then(() => self.clients.claim())
   );
 });
